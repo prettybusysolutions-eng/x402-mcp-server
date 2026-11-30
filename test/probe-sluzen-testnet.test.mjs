@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { probeHealth, validateHealth, probeUnpaidChallenge, validateTestnetChallenge, decodePaymentRequired, validateRoutePath } from '../scripts/probe-sluzen-testnet.mjs';
+import { probeHealth, validateHealth, probeUnpaidChallenge, validateTestnetChallenge, decodePaymentRequired, validateRoutePath, validateQuotedPayment } from '../scripts/probe-sluzen-testnet.mjs';
 
 const ok = (network) => ({ status: 'ok', environment: network, network: network === 'testnet' ? 'xrpl:1' : 'xrpl:0' });
 const fakeResponse = (value, status = 200) => ({ status, text: async () => typeof value === 'string' ? value : JSON.stringify(value) });
@@ -45,19 +45,30 @@ test('rejects redirect responses, invalid JSON, unexpected origin and oversized 
 });
 
 
-const challenge = (change = {}) => ({ network: 'xrpl:1', currency: 'XRP', scheme: 'exact', ...change });
+
+const payTo = 'rN7n3473SaZBCG4dFL83w7a1RXtXtbk2D9';
+const expected = {payTo, amountDrops:'1000'};
+const payment = (change = {}) => ({
+  scheme: 'exact', network: 'xrpl:1', asset: 'XRP', payTo, amount: '1000', ...change
+});
+const challenge = (change = {}) => ({
+  network: 'xrpl:1', currency: 'XRP', scheme: 'exact',
+  accepts: [payment()], ...change
+});
 const header = (data) => Buffer.from(JSON.stringify(data)).toString('base64');
 const challengeResponse = (value, status = 402) => ({
   status, headers: { get: (name) => name.toLowerCase() === 'payment-required' ? value : null }
 });
 
-test('unpaid probe makes one GET to fixed testnet origin and returns sanitized result', async () => {
+test('unpaid probe checks exact independently confirmed quote using one GET and no keys', async () => {
   const calls = [];
-  const data = await probeUnpaidChallenge('/demo-evaluation', async (url, opts) => {
+  const data = await probeUnpaidChallenge('/demo-evaluation', expected, async (url, opts) => {
     calls.push({ url, opts });
     return challengeResponse(header(challenge({nonce:'test-secret-not-to-print'})));
   });
-  assert.deepEqual(data, {network:'xrpl:1', currency:'XRP', scheme:'exact'});
+  assert.deepEqual(data, {
+    network:'xrpl:1', asset:'XRP', payTo, amountDrops:'1000', result:'matched-unpaid-quote-only'
+  });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, 'https://api-testnet.sluzen.network/demo-evaluation');
   assert.equal(calls[0].opts.method, 'GET');
@@ -77,7 +88,7 @@ test('challenge refuses production, missing and inverted network labels', () => 
 test('challenge rejects mismatched currency, scheme and nested Base methods', () => {
   assert.throws(() => validateTestnetChallenge(challenge({currency:'USDC'})), /XRP-denominated/);
   assert.throws(() => validateTestnetChallenge(challenge({scheme:'paychan'})), /scheme/);
-  assert.throws(() => validateTestnetChallenge(challenge({accepts:[{network:'xrpl:1'}, {network:'eip155:8453',currency:'USDC'}]})), /accepted payment method/);
+  assert.throws(() => validateTestnetChallenge(challenge({accepts:[payment(), {network:'eip155:8453',currency:'USDC'}]})), /accepted payment method/);
 });
 
 test('payment-required parser rejects missing, malformed, oversized and noncanonical base64', () => {
@@ -96,9 +107,35 @@ test('route path rejects query strings, scheme swaps, traversal and encoded URLs
 });
 
 test('probe refuses unexpected status, redirect URL and missing challenge header', async () => {
-  await assert.rejects(probeUnpaidChallenge('/demo', async () => challengeResponse(header(challenge()), 200)), /expected unpaid HTTP 402/);
-  await assert.rejects(probeUnpaidChallenge('/demo', async () => ({
+  await assert.rejects(probeUnpaidChallenge('/demo', expected, async () => challengeResponse(header(challenge()), 200)), /expected unpaid HTTP 402/);
+  await assert.rejects(probeUnpaidChallenge('/demo', expected, async () => ({
     ...challengeResponse(header(challenge())), url:'https://api.sluzen.network/demo'
   })), /URL changed/);
-  await assert.rejects(probeUnpaidChallenge('/demo', async () => challengeResponse(null)), /PAYMENT-REQUIRED/);
+  await assert.rejects(probeUnpaidChallenge('/demo', expected, async () => challengeResponse(null)), /PAYMENT-REQUIRED/);
+});
+
+test('quote must pin recipient and exact drops, with no alternate pay option', () => {
+  assert.deepEqual(validateQuotedPayment(challenge(),expected).amountDrops,'1000');
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({payTo:'rUnexpectedRecipient'})]}),expected), /recipient differs/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({amount:'1001'})]}),expected), /amount differs/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({amount:'0'})]}),expected), /amount differs/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({amount:1000})]}),expected), /amount differs/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({asset:'USDC'})]}),expected), /exact\/XRP/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment(),payment()]}),expected), /exactly one/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[]}),expected), /accepted payment method/);
+});
+
+test('unexpected top-level recipient or amount alias blocks the quote', () => {
+  for(const variant of [{payTo:'rAttacker'}, {recipient:'rAttacker'}, {asset:'RLUSD'}, {amount:'10000'}]) {
+    assert.throws(() => validateQuotedPayment(challenge(variant),expected), /conflicting top-level/);
+  }
+});
+
+test('policy must be independently supplied, valid and under strict 0.01 XRP ceiling', async () => {
+  for (const policy of [undefined, {}, {payTo:'bad',amountDrops:'1000'}, {payTo,amountDrops:'0'},
+    {payTo,amountDrops:'10001'}, {payTo,amountDrops:'1.0'}, {payTo,amountDrops:1000},
+    {payTo,amountDrops:'01'}]) {
+    assert.throws(() => validateQuotedPayment(challenge(),policy), /HOLD:/);
+    await assert.rejects(probeUnpaidChallenge('/demo',policy,async()=>{throw Error('must not request');}), /HOLD:/);
+  }
 });
