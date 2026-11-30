@@ -114,8 +114,7 @@ export function validateTestnetChallenge(challenge) {
  * owner; NEVER learn the "expected" price/recipient from the same 402 header.
  * This is quote inspection, NOT authorization to sign or transmit payment.
  */
-export function validateQuotedPayment(challenge, expected) {
-  validateTestnetChallenge(challenge);
+export function validateExpectedQuote(expected) {
   if (!expected || typeof expected !== 'object' || Array.isArray(expected)) {
     throw new Error('HOLD: independent payment policy required');
   }
@@ -127,6 +126,12 @@ export function validateQuotedPayment(challenge, expected) {
       BigInt(amountDrops) > 10000n) {
     throw new Error('HOLD: expected drops must be a positive integer string, capped at 10000 (0.01 XRP)');
   }
+  return {payTo, amountDrops};
+}
+
+export function validateQuotedPayment(challenge, expected) {
+  const {payTo, amountDrops} = validateExpectedQuote(expected);
+  validateTestnetChallenge(challenge);
   if (!Array.isArray(challenge.accepts) || challenge.accepts.length !== 1) {
     throw new Error('HOLD: exactly one XRPL testnet payment option is required');
   }
@@ -148,13 +153,8 @@ export function validateQuotedPayment(challenge, expected) {
 }
 
 export async function probeUnpaidChallenge(routePath, expected, request = fetch) {
-  // Reject invalid policy before making any HTTP request.
-  validateQuotedPayment({
-    network:'xrpl:1', accepts:[{
-      scheme:'exact', network:'xrpl:1', asset:'XRP',
-      payTo:expected?.payTo, amount:expected?.amountDrops,
-    }],
-  }, expected);
+  // Refuse invalid independent policy before any HTTP request.
+  validateExpectedQuote(expected);
   const path = validateRoutePath(routePath);
   const url = 'https://api-testnet.sluzen.network' + path;
   const response = await request(url, {
