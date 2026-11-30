@@ -4,10 +4,10 @@
  *
  * Safe commands:
  *   node scripts/sluzen-testnet-pay-gate.mjs --verify-tarball /path/sdk-2.0.1.tgz
- *   SLUZEN_API_URL=https://api-testnet.sluzen.network \
- *   XRPL_NODE=wss://s.altnet.rippletest.net:51233 \
- *   SLUZEN_HANDSHAKE_PATH=/disposable-route \
- *     node scripts/sluzen-testnet-pay-gate.mjs --check-only
+ *   env -i SLUZEN_API_URL=https://api-testnet.sluzen.network \
+ *     XRPL_NODE=wss://s.altnet.rippletest.net:51233 \
+ *     SLUZEN_HANDSHAKE_PATH=/disposable-route \
+ *     "$(command -v node)" scripts/sluzen-testnet-pay-gate.mjs --check-only
  *
  * Any invocation with --pay is categorically refused until source provenance,
  * executable audit, an isolated runner and egress control have been validated.
@@ -35,8 +35,26 @@ export function verifySdkTarball(bytes, expected = SDK_PIN.integrity) {
   return { version: SDK_PIN.version, sha512Matched: true };
 }
 
+// Exact allowlist for the read-only checker. Do not inherit an ordinary shell
+// environment: use env -i to ensure no unrelated credentials are in process.
+// This is deliberately NOT a configuration validator for an actual SDK payer.
+const CHECK_ONLY_FIELDS = Object.freeze([
+  'SLUZEN_API_URL', 'XRPL_NODE', 'SLUZEN_HANDSHAKE_PATH',
+]);
+const CHECK_ONLY_SET = new Set(CHECK_ONLY_FIELDS);
+
 export function assertPayConfig(env) {
-  if (!env || typeof env !== 'object') throw new Error('HOLD: no environment');
+  if (!env || typeof env !== 'object' || Array.isArray(env)) {
+    throw new Error('HOLD: expected isolated, explicit configuration object');
+  }
+  for (const key of Reflect.ownKeys(env)) {
+    if (typeof key !== 'string' || !CHECK_ONLY_SET.has(key)) {
+      throw new Error('HOLD: unexpected environment key; use env -i with three allowlisted fields only');
+    }
+  }
+  if (Object.keys(env).length !== CHECK_ONLY_FIELDS.length) {
+    throw new Error('HOLD: read-only configuration must contain exactly three allowlisted fields');
+  }
   if (env.SLUZEN_API_URL !== 'https://api-testnet.sluzen.network') {
     throw new Error('HOLD: SLUZEN_API_URL must be the exact testnet API origin');
   }
@@ -44,12 +62,6 @@ export function assertPayConfig(env) {
     throw new Error('HOLD: XRPL_NODE must be the pinned XRPL testnet endpoint');
   }
   validateRoutePath(env.SLUZEN_HANDSHAKE_PATH);
-  for (const [name, value] of Object.entries(env)) {
-    if (!value) continue;
-    if (name === 'NODE_OPTIONS' || /(?:SEED|PRIVATE_KEY|SECRET|API_KEY|ACCESS_TOKEN|AUTH_TOKEN)/i.test(name)) {
-      throw new Error('HOLD: sensitive host credential variable present; use a fresh faucet wallet only in a restricted disposable container');
-    }
-  }
   return { apiOrigin: env.SLUZEN_API_URL, xrplNode: env.XRPL_NODE, path: env.SLUZEN_HANDSHAKE_PATH, mode: 'check-only' };
 }
 
