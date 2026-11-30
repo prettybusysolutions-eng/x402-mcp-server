@@ -100,7 +100,8 @@ test('payment-required parser rejects missing, malformed, oversized and noncanon
     assert.throws(() => decodePaymentRequired(bad), /PAYMENT-REQUIRED/);
   }
   assert.throws(() => decodePaymentRequired(Buffer.from('not-json').toString('base64')), /JSON/);
-  assert.deepEqual(decodePaymentRequired(header(challenge())), challenge());
+  const fixed = challenge();
+  assert.deepEqual(decodePaymentRequired(header(fixed)), fixed);
 });
 
 test('route path rejects query strings, scheme swaps, traversal and encoded URLs', () => {
