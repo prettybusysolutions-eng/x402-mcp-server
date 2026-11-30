@@ -129,9 +129,51 @@ export function validateExpectedQuote(expected) {
   return {payTo, amountDrops};
 }
 
-export function validateQuotedPayment(challenge, expected) {
+/**
+ * SDK 2.0.1 signing path consumes TOP-LEVEL destination + numeric amount.
+ * Accepts[] is auxiliary, never the authority for signed destination or amount.
+ * No signing is performed here.
+ */
+function sameDrops(value, required) {
+  return (typeof value === 'string' || Number.isSafeInteger(value)) &&
+    String(value) === required;
+}
+
+function challengeExpirationMs(value) {
+  // Strictly accept epoch seconds, epoch milliseconds, or an offset-aware ISO
+  // time. Reject ambiguous timezone-free strings, fractions and bad dates.
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    return value < 1e11 ? value * 1000 : value;
+  }
+  if (typeof value === 'string' &&
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) {
+    return Date.parse(value);
+  }
+  return NaN;
+}
+
+export function validateQuotedPayment(challenge, expected, nowMs = Date.now()) {
   const {payTo, amountDrops} = validateExpectedQuote(expected);
   validateTestnetChallenge(challenge);
+  if (typeof challenge.nonce !== 'string' || challenge.nonce.length === 0 ||
+      challenge.nonce.length > 256 || !/^[\x21-\x7e]+$/.test(challenge.nonce)) {
+    throw new Error('HOLD: nonce missing or invalid');
+  }
+  const expiresAt = challengeExpirationMs(challenge.expiration);
+  if (!Number.isFinite(expiresAt) || !Number.isFinite(nowMs) ||
+      expiresAt <= nowMs || expiresAt > nowMs + 24 * 60 * 60 * 1000) {
+    throw new Error('HOLD: challenge expiration missing, expired or outside 24h safety window');
+  }
+  if (challenge.currency !== 'XRP') {
+    throw new Error('HOLD: top-level currency must be XRP');
+  }
+  if (challenge.destination !== payTo) {
+    throw new Error('HOLD: signed destination differs from independently verified recipient');
+  }
+  if (!Number.isSafeInteger(challenge.amount) || challenge.amount < 1 ||
+      String(challenge.amount) !== amountDrops) {
+    throw new Error('HOLD: signed top-level amount differs from exact expected XRP drops');
+  }
   if (!Array.isArray(challenge.accepts) || challenge.accepts.length !== 1) {
     throw new Error('HOLD: exactly one XRPL testnet payment option is required');
   }
@@ -139,11 +181,18 @@ export function validateQuotedPayment(challenge, expected) {
   if (payment.scheme !== 'exact' || payment.network !== 'xrpl:1' || payment.asset !== 'XRP') {
     throw new Error('HOLD: payment option must be exact/XRP/xrpl:1');
   }
-  if (payment.payTo !== payTo) throw new Error('HOLD: recipient differs from independently verified address');
-  if (payment.amount !== amountDrops) throw new Error('HOLD: amount differs from independently verified drops');
-  // A conflicting alias anywhere outside accepts[] is ambiguous, not optional.
+  if (payment.payTo !== payTo) {
+    throw new Error('HOLD: accepts recipient differs from independently verified address');
+  }
+  if (!sameDrops(payment.maxAmountRequired, amountDrops)) {
+    throw new Error('HOLD: accepts maxAmountRequired differs from expected drops');
+  }
+  if (payment.amount !== undefined && !sameDrops(payment.amount, amountDrops)) {
+    throw new Error('HOLD: accepts amount differs from expected drops');
+  }
+  // Optional aliases must agree; signed fields above are always mandatory.
   for (const [name, required] of Object.entries({
-    payTo, recipient: payTo, amount: amountDrops, asset: 'XRP',
+    payTo, recipient: payTo, asset: 'XRP',
   })) {
     if (Object.hasOwn(challenge, name) && challenge[name] !== required) {
       throw new Error('HOLD: conflicting top-level payment field ' + name);
