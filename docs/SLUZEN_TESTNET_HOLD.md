@@ -14,11 +14,23 @@ These are grounds for a testnet-only hold, not an accusation of malicious intent
 ## Read-only gates implemented in draft PR #43
 
 - Health: exact fixed `GET /health` endpoints, no redirects; require testnet = `environment=testnet/network=xrpl:1` and production = `environment=mainnet/network=xrpl:0`.
-- Unpaid challenge: after setting up a **disposable** GET route using separate manual approval, run `node scripts/probe-sluzen-testnet.mjs --challenge-path /your-disposable-route`. This makes an unsigned, no-key HTTP GET to `https://api-testnet.sluzen.network` only. Require a 402 and strict base64 JSON `PAYMENT-REQUIRED`, with top-level `network=xrpl:1`; reject a mainnet or mixed-network `accepts` list. It does **not** settle.
-- Configuration checker: `scripts/sluzen-testnet-pay-gate.mjs --check-only` demands exact API and XRPL node names and a safe route path. It rejects host environment variables suggesting credentials; **it does not and cannot certify a faucet wallet's origin**.
+- Unpaid challenge: after separately approving a **disposable** GET route, independently obtain and verify its exact testnet classic recipient address and the expected price **in XRP drops** from the registered route configuration (not from the 402 itself). Then run `node scripts/probe-sluzen-testnet.mjs --challenge-path /your-disposable-route --expected-pay-to rYOUR_CONFIRMED_CLASSIC_ADDRESS --expected-drops 1000`, replacing placeholders with independently verified values. This makes an unsigned, no-key HTTP GET to `https://api-testnet.sluzen.network` only. Require a 402 with strict base64 JSON `PAYMENT-REQUIRED`, `network=xrpl:1`, and exactly one `accepts[]` entry with `scheme=exact`, `asset=XRP`, `payTo` equal to the confirmed recipient, and `amount` exactly equal to expected positive integer drops (hard ceiling 10,000 drops = 0.01 XRP). Conflicting aliases, alternate payment options and mainnet/USDC terms are refused. This does **not** settle.
+- Configuration checker: `scripts/sluzen-testnet-pay-gate.mjs --check-only` demands exact API, XRPL node and route path. It uses a **strict environment allowlist**: `SLUZEN_API_URL`, `XRPL_NODE`, and `SLUZEN_HANDSHAKE_PATH`, with no others (including ordinary `PATH` or `HOME`). Run explicitly with a sanitized environment rather than your ordinary terminal session:
+  ```sh
+  env -i \
+    SLUZEN_API_URL=https://api-testnet.sluzen.network \
+    XRPL_NODE=wss://s.altnet.rippletest.net:51233 \
+    SLUZEN_HANDSHAKE_PATH=/disposable-route \
+    "$(command -v node)" scripts/sluzen-testnet-pay-gate.mjs --check-only
+  ```
+  It refuses `GH_TOKEN`, `NPM_TOKEN`, `MNEMONIC`, `PASSWORD`, `WALLET_KEY`, and every other unlisted key. **This checks only the environment it can see; it does not certify wallet origin, container isolation or secrets stored outside the process.**
 - Offline byte pin: download `@sluzen/sdk@2.0.1` into an unprivileged throwaway environment, then run `node scripts/sluzen-testnet-pay-gate.mjs --verify-tarball /path/sdk-2.0.1.tgz`. This compares SHA-512 to the pinned npm registry integrity:
   `sha512-6Kuz2cehAoEhgTLe09y/neNiHo8tVMAk3mkbblaIf5vn3MqqMkUZug2O622/Qj/VVc6glNrgdRDU3QwD4vMMCg==`.
   No SDK installation or execution occurs in this step.
+
+## Future testnet wallet secret (NOT implemented)
+
+The read-only checker intentionally does not permit `CLIENT_WALLET_SEED`. A future payment-capable runner must be designed as a **separate implementation**, allowing that *single* fresh faucet-only secret through a narrow injection mechanism **inside** a sealed disposable container. It must never inherit the host environment, pass production Base/CDP credentials, mount host secrets, or relax the current checker in order to make the SDK run. Before signing, independently compare the actual decoded XRPL transaction's Destination, Amount/DeliverMax, Fee and network route against the validated quote and policy; verifying an unsigned server-supplied 402 is not enough to protect against compromised SDK signing logic. There is no secret exception in this PR.
 
 ## Before any actual `pay`
 
