@@ -21,11 +21,32 @@ test('configuration is pinned to exact testnet only', () => {
   }
 });
 
-test('host secrets and ambiguous routes are refused', () => {
-  for (const name of ['CLIENT_WALLET_SEED','BASE_PRIVATE_KEY','CDP_API_KEY','MY_AUTH_TOKEN','NODE_OPTIONS']) {
-    assert.throws(() => assertPayConfig({ ...clean, [name]:'do-not-use' }), /sensitive host credential/);
+test('only three named variables are permitted; ALL other names are refused', () => {
+  for (const name of [
+    'CLIENT_WALLET_SEED', 'BASE_PRIVATE_KEY', 'CDP_API_KEY', 'MY_AUTH_TOKEN',
+    'GH_TOKEN', 'NPM_TOKEN', 'MNEMONIC', 'GITHUB_TOKEN', 'PASSWORD', 'WALLET_KEY',
+    'PATH', 'HOME', 'NODE_OPTIONS', 'RANDOM_UNRECOGNIZED_NAME',
+  ]) {
+    assert.throws(() => assertPayConfig({ ...clean, [name]:'do-not-use' }), /unexpected environment key/);
   }
+  assert.throws(() => assertPayConfig({ ...clean, GH_TOKEN:'' }), /unexpected environment key/);
   assert.throws(() => assertPayConfig({...clean, SLUZEN_HANDSHAKE_PATH:'/trial?invite=abc'}), /route paths/);
+  assert.throws(() => assertPayConfig({...clean, XRPL_NODE:undefined}), /pinned XRPL testnet/);
+  assert.throws(() => assertPayConfig({SLUZEN_API_URL:clean.SLUZEN_API_URL,XRPL_NODE:clean.XRPL_NODE}), /exactly three/);
+});
+
+test('CLI --check-only succeeds in sanitized env and refuses inherited host env', () => {
+  const script=fileURLToPath(new URL('../scripts/sluzen-testnet-pay-gate.mjs',import.meta.url));
+  const ok=spawnSync(process.execPath,[script,'--check-only'],{
+    env:clean,encoding:'utf8',timeout:5000
+  });
+  assert.equal(ok.status,0,ok.stderr);
+  assert.match(ok.stdout, /payment remains DISABLED/);
+  const bad=spawnSync(process.execPath,[script,'--check-only'],{
+    env:{...clean,GH_TOKEN:'danger'},encoding:'utf8',timeout:5000
+  });
+  assert.notEqual(bad.status,0);
+  assert.match(bad.stderr,/unexpected environment key/);
 });
 
 test('tarball must match the precise SHA-512, which does not establish provenance', () => {
