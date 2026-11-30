@@ -109,7 +109,52 @@ export function validateTestnetChallenge(challenge) {
   return { network: 'xrpl:1', currency: challenge.currency ?? null, scheme: challenge.scheme ?? null };
 }
 
-export async function probeUnpaidChallenge(routePath, request = fetch) {
+/**
+ * Match the 402 payment terms to terms independently confirmed with the route
+ * owner; NEVER learn the "expected" price/recipient from the same 402 header.
+ * This is quote inspection, NOT authorization to sign or transmit payment.
+ */
+export function validateQuotedPayment(challenge, expected) {
+  validateTestnetChallenge(challenge);
+  if (!expected || typeof expected !== 'object' || Array.isArray(expected)) {
+    throw new Error('HOLD: independent payment policy required');
+  }
+  const { payTo, amountDrops } = expected;
+  if (typeof payTo !== 'string' || !/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(payTo)) {
+    throw new Error('HOLD: expected classic XRPL receiving address must be provided');
+  }
+  if (typeof amountDrops !== 'string' || !/^[1-9]\d{0,4}$/.test(amountDrops) ||
+      BigInt(amountDrops) > 10000n) {
+    throw new Error('HOLD: expected drops must be a positive integer string, capped at 10000 (0.01 XRP)');
+  }
+  if (!Array.isArray(challenge.accepts) || challenge.accepts.length !== 1) {
+    throw new Error('HOLD: exactly one XRPL testnet payment option is required');
+  }
+  const payment = challenge.accepts[0];
+  if (payment.scheme !== 'exact' || payment.network !== 'xrpl:1' || payment.asset !== 'XRP') {
+    throw new Error('HOLD: payment option must be exact/XRP/xrpl:1');
+  }
+  if (payment.payTo !== payTo) throw new Error('HOLD: recipient differs from independently verified address');
+  if (payment.amount !== amountDrops) throw new Error('HOLD: amount differs from independently verified drops');
+  // A conflicting alias anywhere outside accepts[] is ambiguous, not optional.
+  for (const [name, required] of Object.entries({
+    payTo, recipient: payTo, amount: amountDrops, asset: 'XRP',
+  })) {
+    if (Object.hasOwn(challenge, name) && challenge[name] !== required) {
+      throw new Error('HOLD: conflicting top-level payment field ' + name);
+    }
+  }
+  return { network:'xrpl:1', asset:'XRP', payTo, amountDrops, result:'matched-unpaid-quote-only' };
+}
+
+export async function probeUnpaidChallenge(routePath, expected, request = fetch) {
+  // Reject invalid policy before making any HTTP request.
+  validateQuotedPayment({
+    network:'xrpl:1', accepts:[{
+      scheme:'exact', network:'xrpl:1', asset:'XRP',
+      payTo:expected?.payTo, amount:expected?.amountDrops,
+    }],
+  }, expected);
   const path = validateRoutePath(routePath);
   const url = 'https://api-testnet.sluzen.network' + path;
   const response = await request(url, {
@@ -121,21 +166,25 @@ export async function probeUnpaidChallenge(routePath, request = fetch) {
   if (response.status !== 402) throw new Error('HOLD: expected unpaid HTTP 402; got ' + response.status);
   if (response.url && response.url !== url) throw new Error('HOLD: challenge origin/URL changed');
   const header = response.headers?.get?.('payment-required');
-  return validateTestnetChallenge(decodePaymentRequired(header));
+  return validateQuotedPayment(decodePaymentRequired(header), expected);
 }
 
 const directlyInvoked = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (directlyInvoked) {
   try {
-    if (process.argv.length !== 2 &&
-        !(process.argv.length === 4 && process.argv[2] === '--challenge-path')) {
-      throw new Error('Usage: node scripts/probe-sluzen-testnet.mjs [--challenge-path /disposable-route]');
+    const challengeMode = process.argv.length === 8 &&
+      process.argv[2] === '--challenge-path' &&
+      process.argv[4] === '--expected-pay-to' &&
+      process.argv[6] === '--expected-drops';
+    if (process.argv.length !== 2 && !challengeMode) {
+      throw new Error('Usage: node scripts/probe-sluzen-testnet.mjs [--challenge-path /disposable-route --expected-pay-to r... --expected-drops 1000]');
     }
+    const expected = challengeMode ? { payTo:process.argv[5], amountDrops:process.argv[7] } : null;
     const testnet = await probeHealth('testnet');
     const mainnet = await probeHealth('mainnet');
     const result = { checkedAt: new Date().toISOString(), mode: 'read-only', testnet, mainnet };
-    if (process.argv[2] === '--challenge-path') {
-      result.challenge = await probeUnpaidChallenge(process.argv[3]);
+    if (challengeMode) {
+      result.challenge = await probeUnpaidChallenge(process.argv[3], expected);
     }
     console.log(JSON.stringify(result));
     console.log('PASS: read-only network checks; no invite claim, SDK invocation, signing or settlement.');
