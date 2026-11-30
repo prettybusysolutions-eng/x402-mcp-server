@@ -49,10 +49,14 @@ test('rejects redirect responses, invalid JSON, unexpected origin and oversized 
 const payTo = 'rN7n3473SaZBCG4dFL83w7a1RXtXtbk2D9';
 const expected = {payTo, amountDrops:'1000'};
 const payment = (change = {}) => ({
-  scheme: 'exact', network: 'xrpl:1', asset: 'XRP', payTo, amount: '1000', ...change
+  scheme: 'exact', network: 'xrpl:1', asset: 'XRP',
+  payTo, maxAmountRequired: '1000', ...change
 });
 const challenge = (change = {}) => ({
   network: 'xrpl:1', currency: 'XRP', scheme: 'exact',
+  destination: payTo, amount: 1000,
+  nonce: 'fresh-one-time-test-nonce',
+  expiration: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
   accepts: [payment()], ...change
 });
 const header = (data) => Buffer.from(JSON.stringify(data)).toString('base64');
@@ -60,11 +64,11 @@ const challengeResponse = (value, status = 402) => ({
   status, headers: { get: (name) => name.toLowerCase() === 'payment-required' ? value : null }
 });
 
-test('unpaid probe checks exact independently confirmed quote using one GET and no keys', async () => {
+test('unpaid probe checks SDK-signed destination/number plus independent quote with one GET', async () => {
   const calls = [];
   const data = await probeUnpaidChallenge('/demo-evaluation', expected, async (url, opts) => {
     calls.push({ url, opts });
-    return challengeResponse(header(challenge({nonce:'test-secret-not-to-print'})));
+    return challengeResponse(header(challenge()));
   });
   assert.deepEqual(data, {
     network:'xrpl:1', asset:'XRP', payTo, amountDrops:'1000', result:'matched-unpaid-quote-only'
@@ -114,19 +118,47 @@ test('probe refuses unexpected status, redirect URL and missing challenge header
   await assert.rejects(probeUnpaidChallenge('/demo', expected, async () => challengeResponse(null)), /PAYMENT-REQUIRED/);
 });
 
-test('quote must pin recipient and exact drops, with no alternate pay option', () => {
-  assert.deepEqual(validateQuotedPayment(challenge(),expected).amountDrops,'1000');
-  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({payTo:'rUnexpectedRecipient'})]}),expected), /recipient differs/);
-  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({amount:'1001'})]}),expected), /amount differs/);
-  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({amount:'0'})]}),expected), /amount differs/);
-  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({amount:1000})]}),expected), /amount differs/);
-  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({asset:'USDC'})]}),expected), /exact\/XRP/);
-  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment(),payment()]}),expected), /exactly one/);
-  assert.throws(() => validateQuotedPayment(challenge({accepts:[]}),expected), /accepted payment method/);
+test('honest SDK-shaped challenge passes; accepts amount is optional and may be numeric', () => {
+  assert.equal(validateQuotedPayment(challenge(),expected).amountDrops,'1000');
+  assert.equal(validateQuotedPayment(challenge({accepts:[payment({maxAmountRequired:1000, amount:1000})]}),expected).amountDrops,'1000');
+  assert.equal(validateQuotedPayment(challenge({accepts:[payment({amount:'1000'})]}),expected).amountDrops,'1000');
 });
 
-test('unexpected top-level recipient or amount alias blocks the quote', () => {
-  for(const variant of [{payTo:'rAttacker'}, {recipient:'rAttacker'}, {asset:'RLUSD'}, {amount:'10000'}]) {
+test('swapping signed destination is refused even if accepts payTo is correct', () => {
+  const malicious=challenge({destination:'rAttackerAddressButNotTheRecipient'});
+  assert.equal(malicious.accepts[0].payTo,payTo);
+  assert.throws(() => validateQuotedPayment(malicious,expected), /signed destination differs/);
+  assert.throws(() => validateQuotedPayment(challenge({destination:undefined}),expected), /signed destination differs/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({payTo:'rAttacker'})]}),expected), /accepts recipient differs/);
+});
+
+test('signed top-level amount is mandatory safe integer and exact drops', () => {
+  for(const v of [1001, '1001', '1000', 0, -1, 1.1, 2**53, null, undefined]) {
+    assert.throws(() => validateQuotedPayment(challenge({amount:v}),expected), /signed top-level amount/);
+  }
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({maxAmountRequired:'1001'})]}),expected), /maxAmountRequired/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({maxAmountRequired:undefined})]}),expected), /maxAmountRequired/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({amount:1001})]}),expected), /accepts amount/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({amount:'01000'})]}),expected), /accepts amount/);
+});
+
+test('challenge requires XRP, a nonempty printable nonce and future expiration', () => {
+  for(const variant of [{currency:undefined},{currency:'USDC'},{nonce:''},{nonce:undefined},{nonce:'bad\nnonce'},{expiration:null},{expiration:'not-a-date'}, {expiration:'2026-11-30T18:00:00'}, {expiration:new Date(Date.now()-1000).toISOString()}, {expiration:new Date(Date.now()+25*3600000).toISOString()}]) {
+    assert.throws(() => validateQuotedPayment(challenge(variant),expected), /HOLD:/);
+  }
+  const epochSeconds=Math.floor((Date.now()+600000)/1000);
+  assert.equal(validateQuotedPayment(challenge({expiration:epochSeconds}),expected).amountDrops,'1000');
+});
+
+test('multiple, mixed-chain or ambiguous accepts choices are refused', () => {
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment(),payment()]}),expected), /exactly one/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[]}),expected), /accepted payment method/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({asset:'USDC'})]}),expected), /exact\/XRP/);
+  assert.throws(() => validateQuotedPayment(challenge({accepts:[payment({network:'xrpl:0'})]}),expected), /accepted payment method/);
+});
+
+test('optional top-level aliases cannot contradict signed recipient and currency', () => {
+  for(const variant of [{payTo:'rAttacker'}, {recipient:'rAttacker'}, {asset:'RLUSD'}]) {
     assert.throws(() => validateQuotedPayment(challenge(variant),expected), /conflicting top-level/);
   }
 });
